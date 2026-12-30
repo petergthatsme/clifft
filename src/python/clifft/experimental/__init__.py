@@ -6,6 +6,8 @@ import importlib
 from types import ModuleType
 from typing import TYPE_CHECKING
 
+from clifft._clifft_core import CliffordFrameState
+
 if TYPE_CHECKING:
     import clifft.experimental.cuda as cuda
     import clifft.experimental.hip as hip
@@ -21,4 +23,4 @@ def __getattr__(name: str) -> ModuleType:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-__all__ = ["cuda", "hip"]
+__all__ = ["CliffordFrameState", "cuda", "hip"]

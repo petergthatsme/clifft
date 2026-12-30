@@ -297,3 +297,38 @@ assert np.allclose(result.exp_vals, 1.0)
 Each Pauli product passed to `EXP_VAL`, such as `X0`, `Z0*Z1`, or
 `X0*Y1*Z2`, produces one column with values in `[-1, +1]`. The program reports
 the number of columns as `program.num_exp_vals`.
+
+## Continue a trajectory from Python
+
+When the next gates depend on a decision in Python, use
+`clifft.experimental.CliffordFrameState` to evolve one state across calls.
+Copy it to try a measurement while preserving the original state:
+
+```python
+import clifft
+from clifft.experimental import CliffordFrameState
+
+live = CliffordFrameState(2, seed=10)
+live.apply(clifft.parse("H 0\nR_Z(0.125) 0\nCX 0 1"))
+branch = live.copy(seed=11)
+bits = branch.apply(clifft.parse("M 1 0"))
+assert bits[0] == bits[1]
+assert live.expectation_value("XX") > 0.9
+assert branch.expectation_value("XX") == 0
+```
+
+The state starts in the all-zero basis state and supports 1 to 17 qubits.
+`apply` accepts a parsed `Circuit` containing H, S, X, Y, Z, CX, `R_Z`,
+Z measurements (`M`) and resets (`R`). Angles in `R_Z` are in half-turns;
+`RZ` is a reset alias. Use plain qubit targets and omit noise arguments.
+Unsupported operations cause an error before the fragment runs. The returned
+list contains one bit per explicit measurement in execution order. Reset
+outcomes remain internal. Copies start a separate random stream. Omitting
+`seed` draws fresh entropy; use distinct seeds for reproducible branches.
+
+`expectation_value` accepts a signed Pauli string such as `-XY` (qubit 0
+on the right) or a Hermitian Qiskit `Pauli`. It leaves the state unchanged.
+`active_width` counts the currently active coordinates, `peak_active_width`
+includes the history before a copy, and `norm_squared` reports the sum of
+squared amplitude magnitudes. Storage for amplitudes grows exponentially
+with peak active width.

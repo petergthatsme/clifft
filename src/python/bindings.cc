@@ -10,6 +10,7 @@
 #include "clifft/noncomp/fixed.h"
 #include "clifft/noncomp/level.h"
 #include "clifft/noncomp/model.h"
+#include "clifft/noncomp/online_state.h"
 #include "clifft/noncomp/policy.h"
 #include "clifft/noncomp/program.h"
 #include "clifft/noncomp/sample.h"
@@ -33,8 +34,10 @@
 #include "clifft/util/runtime_isa.h"
 #include "clifft/util/version.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <limits>
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
@@ -479,6 +482,233 @@ nb::object sampling_result_to_python(Result result, const clifft::Program& progr
                               nb::arg("bit_packed") = outputs.bit_packed,
                               nb::arg("execution") = nb::cast(result.execution));
 }
+
+// One trajectory, suspended between parsed circuit fragments. The quantum
+// state and the measurement stream have separate lifetimes when branching.
+class CliffordFrameState {
+    using Gate = clifft::GateType;
+    using Rotation = clifft::noncomp_detail::OnlineRotation;
+    clifft::noncomp_detail::OnlineState quantum_;
+    clifft::PauliString axis_;
+    clifft::Xoshiro256PlusPlus rng_;
+
+    static uint32_t checked_size(uint32_t n) {
+        // Bound worst-case dense storage even if every coordinate activates.
+        if (n == 0 || n > 17)
+            throw std::invalid_argument("expected 1 to 17 qubits");
+        return n;
+    }
+
+    void check_ready() const {
+        if (quantum_.pending())
+            throw std::runtime_error("incomplete activation; discard this state");
+    }
+
+    // Validate the entire fragment before mutation. Only rotation coefficients
+    // are static: each physical axis depends on all preceding outcomes.
+    std::vector<Rotation> prepare(const clifft::Circuit& circuit) const {
+        check_ready();
+        if (circuit.num_qubits > quantum_.frame.n)
+            throw std::invalid_argument("circuit exceeds state width");
+        std::vector<Rotation> rotations;
+        size_t records = 0;
+        for (const auto& node : circuit.nodes) {
+            const auto gate = node.gate;
+            switch (gate) {
+                case Gate::H:
+                case Gate::S:
+                case Gate::X:
+                case Gate::Y:
+                case Gate::Z:
+                case Gate::CX:
+                case Gate::R:
+                    break;
+                case Gate::M:
+                    ++records;
+                    break;
+                case Gate::R_Z: {
+                    if (node.args.size() != 1)
+                        throw std::invalid_argument("R_Z requires one angle in half-turns");
+                    const double angle = node.args[0];
+                    Rotation rotation{clifft::sampling::prepare_promotion(angle), std::nullopt};
+                    // Only exact Clifford angles can skip the coherent rotation.
+                    if (std::remainder(angle, 0.5) == 0)
+                        rotation.clifford = clifft::classify_clifford_rotation(angle);
+                    rotations.push_back(rotation);
+                    break;
+                }
+                default:
+                    throw std::invalid_argument("CliffordFrameState does not support " +
+                                                std::string(clifft::gate_name(gate)));
+            }
+            if (gate != Gate::R_Z && !node.args.empty())
+                throw std::invalid_argument("unexpected gate arguments");
+            const bool pair = clifft::gate_arity(gate) == clifft::GateArity::PAIR;
+            if (node.targets.size() != (pair ? 2u : 1u) ||
+                (pair && node.targets[0] == node.targets[1]))
+                throw std::invalid_argument("invalid gate operands");
+            for (auto target : node.targets) {
+                if (target.is_rec() || target.is_inverted() || target.has_pauli() ||
+                    target.value() >= quantum_.frame.n)
+                    throw std::invalid_argument("expected a plain qubit within the state");
+            }
+        }
+        if (records != circuit.num_measurements)
+            throw std::invalid_argument("inconsistent measurement count");
+        return rotations;
+    }
+
+    // Return the number of completed records. A rejected projection stops
+    // before collapse; the caller discards the trial state in that case.
+    size_t execute(const clifft::Circuit& circuit, std::span<const Rotation> rotations,
+                   std::span<int> bits, std::span<double> probabilities = {}) {
+        size_t rotation = 0, record = 0;
+        for (const auto& node : circuit.nodes) {
+            const auto gate = node.gate;
+            const auto q = node.targets[0].value();
+            if (gate == Gate::R_Z) {
+                quantum_.frame.axis(q, 'Z', axis_);
+                quantum_.rotate(axis_.view(), rotations[rotation++]);
+                if (quantum_.pending()) {
+                    quantum_.state.ensure_capacity(active_width() + 1);
+                    quantum_.finish_activation();
+                }
+            } else if (gate == Gate::R) {
+                quantum_.frame.axis(q, 'Z', axis_);
+                if (quantum_.measure(axis_.view(), rng_))
+                    quantum_.frame.physical(Gate::X, q, 0, {});
+            } else if (gate == Gate::M) {
+                quantum_.frame.axis(q, 'Z', axis_);
+                std::optional<bool> forced;
+                if (!probabilities.empty()) {
+                    const auto p = quantum_.populations(axis_.view());
+                    forced = bits[record] != 0;
+                    if (!clifft::is_finite_non_negative(p.zero) ||
+                        !clifft::is_finite_non_negative(p.one) ||
+                        !clifft::is_finite_robust(p.total()) || p.total() <= 0)
+                        return record;
+                    using Kind = clifft::sampling::MeasurementBranchKind;
+                    const auto kind = clifft::sampling::classify_measurement_branch(p).kind;
+                    if ((kind == Kind::DeterministicZero && *forced) ||
+                        (kind == Kind::DeterministicOne && !*forced))
+                        return record;
+                    probabilities[record] = p.one / p.total();
+                }
+                bits[record++] = quantum_.measure(axis_.view(), rng_, forced);
+            } else {
+                // All Clifford gates accepted by prepare have direct frame actions.
+                const auto b = node.targets.size() == 2 ? node.targets[1].value() : 0;
+                quantum_.frame.physical(gate, q, b, {});
+            }
+        }
+        return record;
+    }
+
+  public:
+    CliffordFrameState(uint32_t n, std::optional<uint64_t> seed)
+        : quantum_(checked_size(n)), axis_(n), rng_(seed.value_or(0)) {
+        if (!seed)
+            rng_.seed_from_entropy();
+    }
+
+    uint32_t active_width() const { return quantum_.state.active_width(); }
+    uint32_t peak_active_width() const { return quantum_.peak; }
+
+    double norm_squared() const {
+        check_ready();
+        // Keep summation error small enough to distinguish it from norm drift.
+        long double norm = 0;
+        for (double x : quantum_.state.real())
+            norm += x * x;
+        for (double x : quantum_.state.imag())
+            norm += x * x;
+        return static_cast<double>(norm);
+    }
+
+    CliffordFrameState copy(std::optional<uint64_t> seed) const {
+        check_ready();
+        CliffordFrameState result(quantum_.frame.n, seed);
+        auto& dest = result.quantum_;
+        dest.frame.copy_tableau(quantum_.frame);
+        dest.state.ensure_capacity(active_width());
+        dest.state.set_active_width(active_width());
+        std::ranges::copy(quantum_.state.real(), dest.state.real().begin());
+        std::ranges::copy(quantum_.state.imag(), dest.state.imag().begin());
+        dest.peak = quantum_.peak;
+        return result;
+    }
+
+    std::vector<int> apply(const clifft::Circuit& circuit) {
+        const auto rotations = prepare(circuit);
+        std::vector<int> bits(circuit.num_measurements);
+        execute(circuit, rotations, bits);
+        return bits;
+    }
+
+    std::vector<double> replay(const clifft::Circuit& circuit, std::vector<int> bits) {
+        const auto rotations = prepare(circuit);
+        if (bits.size() != circuit.num_measurements ||
+            std::ranges::any_of(bits, [](int b) { return b != 0 && b != 1; }))
+            throw std::invalid_argument("expected one binary outcome per measurement");
+        auto trial = copy(0);
+        trial.rng_ = rng_;
+        std::vector<double> probabilities(bits.size());
+        const auto completed = trial.execute(circuit, rotations, bits, probabilities);
+        if (completed != bits.size())
+            throw std::invalid_argument("unreachable outcome " + std::to_string(bits[completed]) +
+                                        " at bit " + std::to_string(completed));
+        quantum_ = std::move(trial.quantum_);
+        rng_ = trial.rng_;
+        return probabilities;
+    }
+
+    double expectation_value(nb::object pauli) {
+        check_ready();
+        const auto n = quantum_.frame.n;
+        uint64_t x = 0, z = 0;
+        bool negative = false;
+        if (nb::isinstance<nb::str>(pauli)) {
+            auto label = nb::cast<std::string>(pauli);
+            negative = label.starts_with('-');
+            if (negative || label.starts_with('+'))
+                label.erase(0, 1);
+            if (label.size() != n || label.find_first_not_of("IXYZ") != std::string::npos)
+                throw std::invalid_argument("expected one I, X, Y or Z per qubit");
+            for (char c : label) {
+                x = (x << 1) | (c == 'X' || c == 'Y');
+                z = (z << 1) | (c == 'Z' || c == 'Y');
+            }
+        } else {
+            // Qiskit orders the masks by qubit and supplies a separate (-i)^phase.
+            auto mask = [n](nb::handle values) {
+                nb::ndarray<nb::numpy, const bool, nb::ndim<1>, nb::device::cpu> bits;
+                if (!nb::try_cast(values, bits, false) || bits.shape(0) != n)
+                    throw std::invalid_argument("expected a boolean vector of state width");
+                uint64_t result = 0;
+                for (uint32_t i = 0; i < n; ++i)
+                    result |= uint64_t{bits(i)} << i;
+                return result;
+            };
+            x = mask(pauli.attr("x"));
+            z = mask(pauli.attr("z"));
+            auto index = nb::steal<nb::object>(PyNumber_Index(pauli.attr("phase").ptr()));
+            if (!index.is_valid())
+                throw nb::python_error();
+            int phase;
+            if (!nb::try_cast(index, phase) || (phase != 0 && phase != 2))
+                throw std::invalid_argument("expected Hermitian Pauli phase 0 or 2");
+            negative = phase == 2;
+        }
+        // map includes the intrinsic i of each Y factor.
+        quantum_.frame.map(clifft::MaskView{std::span(&x, 1)}, clifft::MaskView{std::span(&z, 1)},
+                           axis_);
+        const auto p = quantum_.populations(axis_.view());
+        if (!clifft::is_finite_non_negative(p.zero) || !clifft::is_finite_non_negative(p.one) ||
+            !clifft::is_finite_robust(p.total()) || p.total() <= 0)
+            throw std::runtime_error("invalid measurement populations");
+        return (negative ? -1 : 1) * (p.zero - p.one) / p.total();
+    }
+};
 
 }  // namespace
 
@@ -1101,6 +1331,22 @@ NB_MODULE(_clifft_core, m) {
                    std::to_string(c.num_qubits) + " qubits, " + std::to_string(c.num_measurements) +
                    " measurements)";
         });
+
+    nb::class_<CliffordFrameState>(m, "CliffordFrameState",
+                                   "One evolving quantum trajectory in a Clifford frame.")
+        .def(nb::init<uint32_t, std::optional<uint64_t>>(), nb::arg("n"), nb::kw_only(),
+             nb::arg("seed") = nb::none())
+        .def("apply", &CliffordFrameState::apply, nb::arg("circuit"),
+             "Apply a parsed fragment and return measurement bits in execution order.")
+        .def("copy", &CliffordFrameState::copy, nb::kw_only(), nb::arg("seed") = nb::none(),
+             "Copy the quantum state with a fresh, independently seeded measurement stream.")
+        .def("expectation_value", &CliffordFrameState::expectation_value, nb::arg("pauli"),
+             "Evaluate a signed Pauli label (qubit 0 on the right) or a Hermitian Qiskit Pauli.")
+        .def("_replay", &CliffordFrameState::replay, nb::arg("circuit"), nb::arg("bits"),
+             "Project onto a test record and return conditional probabilities of one.")
+        .def_prop_ro("active_width", &CliffordFrameState::active_width)
+        .def_prop_ro("peak_active_width", &CliffordFrameState::peak_active_width)
+        .def_prop_ro("norm_squared", &CliffordFrameState::norm_squared);
 
     nb::class_<clifft::Qasm2Import>(
         m, "Qasm2Import",
