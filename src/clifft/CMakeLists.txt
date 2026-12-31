@@ -54,6 +54,7 @@ add_library(clifft_core STATIC
     sampling/sampler.cc
     sampling/state.cc
     api/basis_probabilities.cc
+    api/clifford_frame_state.cc
     api/program.cc
     api/sampler.cc
     api/sampling_preparation.cc
