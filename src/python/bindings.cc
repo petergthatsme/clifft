@@ -558,10 +558,16 @@ class CliffordFrameState {
         return rotations;
     }
 
-    // Return the number of completed records. A rejected projection stops
-    // before collapse; the caller discards the trial state in that case.
-    size_t execute(const clifft::Circuit& circuit, std::span<const Rotation> rotations,
-                   std::span<int> bits, std::span<double> probabilities = {}) {
+    struct ReplayFailure {
+        enum Kind { InvalidPopulations, RandomReset, Unreachable } kind;
+        uint32_t line;
+        size_t record;
+    };
+
+    // Even an empty replay record must check resets for hidden random outcomes.
+    std::optional<ReplayFailure> execute(const clifft::Circuit& circuit,
+                                         std::span<const Rotation> rotations, std::span<int> bits,
+                                         std::optional<std::span<double>> probabilities = {}) {
         size_t rotation = 0, record = 0;
         for (const auto& node : circuit.nodes) {
             const auto gate = node.gate;
@@ -579,35 +585,43 @@ class CliffordFrameState {
                     quantum_.state.ensure_capacity(required);
                     quantum_.finish_activation();
                 }
-            } else if (gate == Gate::R) {
-                quantum_.frame.axis(q, 'Z', axis_);
-                if (quantum_.measure(axis_.view(), rng_))
-                    quantum_.frame.physical(Gate::X, q, 0, {});
-            } else if (gate == Gate::M) {
+            } else if (gate == Gate::R || gate == Gate::M) {
                 quantum_.frame.axis(q, 'Z', axis_);
                 std::optional<bool> forced;
-                if (!probabilities.empty()) {
+                if (probabilities) {
                     const auto p = quantum_.populations(axis_.view());
-                    forced = bits[record] != 0;
                     if (!clifft::is_finite_non_negative(p.zero) ||
                         !clifft::is_finite_non_negative(p.one) ||
                         !clifft::is_finite_robust(p.total()) || p.total() <= 0)
-                        return record;
+                        return ReplayFailure{ReplayFailure::InvalidPopulations, node.source_line,
+                                             record};
                     using Kind = clifft::sampling::MeasurementBranchKind;
                     const auto kind = clifft::sampling::classify_measurement_branch(p).kind;
-                    if ((kind == Kind::DeterministicZero && *forced) ||
-                        (kind == Kind::DeterministicOne && !*forced))
-                        return record;
-                    probabilities[record] = p.one / p.total();
+                    if (gate == Gate::R) {
+                        if (kind == Kind::Random)
+                            return ReplayFailure{ReplayFailure::RandomReset, node.source_line,
+                                                 record};
+                        forced = kind == Kind::DeterministicOne;
+                    } else {
+                        forced = bits[record] != 0;
+                        if (kind != Kind::Random && *forced != (kind == Kind::DeterministicOne))
+                            return ReplayFailure{ReplayFailure::Unreachable, node.source_line,
+                                                 record};
+                        (*probabilities)[record] = p.one / p.total();
+                    }
                 }
-                bits[record++] = quantum_.measure(axis_.view(), rng_, forced);
+                const bool outcome = quantum_.measure(axis_.view(), rng_, forced);
+                if (gate == Gate::M)
+                    bits[record++] = outcome;
+                else if (outcome)
+                    quantum_.frame.physical(Gate::X, q, 0, {});
             } else {
                 // All Clifford gates accepted by prepare have direct frame actions.
                 const auto b = node.targets.size() == 2 ? node.targets[1].value() : 0;
                 quantum_.frame.physical(gate, q, b, {});
             }
         }
-        return record;
+        return std::nullopt;
     }
 
   public:
@@ -662,51 +676,33 @@ class CliffordFrameState {
             std::ranges::any_of(bits, [](int b) { return b != 0 && b != 1; }))
             throw std::invalid_argument("expected one binary outcome per measurement");
         auto trial = copy(0);
-        trial.rng_ = rng_;
         std::vector<double> probabilities(bits.size());
-        const auto completed = trial.execute(circuit, rotations, bits, probabilities);
-        if (completed != bits.size())
-            throw std::invalid_argument("unreachable outcome " + std::to_string(bits[completed]) +
-                                        " at bit " + std::to_string(completed));
+        if (auto failure = trial.execute(circuit, rotations, bits, probabilities)) {
+            const auto line = " at circuit line " + std::to_string(failure->line);
+            if (failure->kind == ReplayFailure::InvalidPopulations)
+                throw std::runtime_error("invalid measurement populations" + line);
+            if (failure->kind == ReplayFailure::RandomReset)
+                throw std::invalid_argument("replay requires a deterministic reset" + line +
+                                            "; measure the qubit explicitly before resetting it");
+            throw std::invalid_argument("unreachable outcome " +
+                                        std::to_string(bits[failure->record]) + " at bit " +
+                                        std::to_string(failure->record) + line);
+        }
         quantum_ = std::move(trial.quantum_);
-        rng_ = trial.rng_;
         return probabilities;
     }
 
-    double expectation_value(nb::object pauli) {
+    double expectation_value(std::string_view label) {
         check_ready();
         const auto n = quantum_.frame.n;
-        bool negative = false;
-        if (nb::isinstance<nb::str>(pauli)) {
-            auto label = nb::cast<std::string>(pauli);
-            negative = label.starts_with('-');
-            if (negative || label.starts_with('+'))
-                label.erase(0, 1);
-            if (label.size() != n || label.find_first_not_of("IXYZ") != std::string::npos)
-                throw std::invalid_argument("expected one I, X, Y or Z per qubit");
-            for (uint32_t q = 0; q < n; ++q) {
-                const char c = label[n - 1 - q];
-                observable_.set_pauli(q, c == 'X' || c == 'Y', c == 'Z' || c == 'Y');
-            }
-        } else {
-            // Qiskit orders the masks by qubit and supplies a separate (-i)^phase.
-            auto mask = [n](nb::handle values) {
-                nb::ndarray<nb::numpy, const bool, nb::ndim<1>, nb::device::cpu> bits;
-                if (!nb::try_cast(values, bits, false) || bits.shape(0) != n)
-                    throw std::invalid_argument("expected a boolean vector of state width");
-                return bits;
-            };
-            const auto x = mask(pauli.attr("x"));
-            const auto z = mask(pauli.attr("z"));
-            auto index = nb::steal<nb::object>(PyNumber_Index(pauli.attr("phase").ptr()));
-            if (!index.is_valid())
-                throw nb::python_error();
-            int phase;
-            if (!nb::try_cast(index, phase) || (phase != 0 && phase != 2))
-                throw std::invalid_argument("expected Hermitian Pauli phase 0 or 2");
-            negative = phase == 2;
-            for (uint32_t q = 0; q < n; ++q)
-                observable_.set_pauli(q, x(q), z(q));
+        const bool negative = label.starts_with('-');
+        if (negative || label.starts_with('+'))
+            label.remove_prefix(1);
+        if (label.size() != n || label.find_first_not_of("IXYZ") != std::string_view::npos)
+            throw std::invalid_argument("expected one I, X, Y or Z per qubit");
+        for (uint32_t q = 0; q < n; ++q) {
+            const char c = label[n - 1 - q];
+            observable_.set_pauli(q, c == 'X' || c == 'Y', c == 'Z' || c == 'Y');
         }
         // map includes the intrinsic i of each Y factor.
         quantum_.frame.map(observable_.x(), observable_.z(), axis_);
@@ -1353,9 +1349,11 @@ NB_MODULE(_clifft_core, m) {
         .def("copy", &CliffordFrameState::copy, nb::kw_only(), nb::arg("seed") = nb::none(),
              "Copy the quantum state with a fresh, independently seeded measurement stream.")
         .def("expectation_value", &CliffordFrameState::expectation_value, nb::arg("pauli"),
-             "Evaluate a signed Pauli label (qubit 0 on the right) or a Hermitian Qiskit Pauli.")
-        .def("_replay", &CliffordFrameState::replay, nb::arg("circuit"), nb::arg("bits"),
-             "Project onto a test record and return conditional probabilities of one.")
+             "Evaluate a signed Pauli label with qubit 0 on the right.")
+        .def("replay", &CliffordFrameState::replay, nb::arg("circuit"), nb::arg("bits"),
+             "Project onto one bit per M in execution order and return each conditional P(1). "
+             "Resets must be deterministic. Failure leaves the state unchanged. "
+             "Replay never advances the measurement stream.")
         .def_prop_ro("active_width", &CliffordFrameState::active_width)
         .def_prop_ro("peak_active_width", &CliffordFrameState::peak_active_width)
         .def_prop_ro("norm_squared", &CliffordFrameState::norm_squared);

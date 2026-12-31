@@ -336,8 +336,45 @@ list contains one bit per explicit measurement in execution order. Reset
 outcomes remain internal. Copies start a separate random stream. Omitting
 `seed` draws fresh entropy; use distinct seeds for reproducible branches.
 
-`expectation_value` accepts a signed Pauli string such as `-XY` (qubit 0
-on the right) or a Hermitian Qiskit `Pauli`. It leaves the state unchanged.
+`expectation_value` accepts a Pauli string such as `-XY` with an optional
+sign and qubit 0 on the right. It leaves the state unchanged.
 `active_width` counts the currently active coordinates, `peak_active_width`
 includes the history before a copy, and `norm_squared` reports the sum of
 squared amplitude magnitudes.
+
+### Replay a measurement record
+
+Two simulators can draw different outcomes even with the same seed. Use
+`replay(circuit, bits)` to follow a record from a reference simulator and
+compare intermediate states after each fragment. You can also postselect
+a rare outcome or explore different branches on copies:
+
+```python
+import clifft
+from clifft.experimental import CliffordFrameState
+
+live = CliffordFrameState(2)
+live.apply(clifft.parse("H 0\nCX 0 1"))
+readout = clifft.parse("M 0 1")
+left, right = live.copy(), live.copy()
+assert left.replay(readout, [0, 0]) == [0.5, 0.0]
+assert right.replay(readout, [1, 1]) == [0.5, 1.0]
+assert live.expectation_value("XX") == 1
+right.apply(clifft.parse("X 0"))
+assert right.apply(readout) == [0, 1]
+```
+
+Supply one bit per `M` in execution order. Each returned value is the
+probability of **one** given the preceding bits, even when you requested
+zero. Here the first measurement determines the second. On success, the
+state continues from the selected branch. Replay never consumes random draws.
+
+An unreachable bit or a reset with a random outcome raises `ValueError`.
+Clifft treats relative branch probabilities at or below `1e-18` as zero
+when deciding reachability. A reset after measuring the same qubit is
+deterministic. To specify an otherwise hidden reset outcome, insert an `M`
+immediately before the `R` and include its bit in the record.
+
+Replay works on a temporary copy so a failed call leaves the original state
+unchanged. For benchmarks, replay lets you compare runs along the same
+branch. Time `apply` separately to measure ordinary sampling throughput.

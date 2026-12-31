@@ -3,7 +3,6 @@
 import math
 
 import pytest
-from qiskit.quantum_info import Pauli
 
 import clifft
 from clifft.experimental import CliffordFrameState
@@ -49,10 +48,59 @@ def test_projections_and_rejected_record() -> None:
     state.apply(clifft.parse("H 1\nCX 1 0\nX 0"))
     measure = clifft.parse("M 1 0")
     with pytest.raises(ValueError):
-        state._replay(measure, [1, 1])
+        state.replay(measure, [1, 1])
     assert state.expectation_value("XX") == 1
-    assert state._replay(measure, [1, 0]) == [0.5, 0.0]
+    assert state.replay(measure, [1, 0]) == [0.5, 0.0]
     assert state.apply(measure) == [1, 0]
+
+
+@pytest.mark.parametrize("bits", [[], [0], [1]])
+def test_replay_rejects_hidden_random_reset(bits: list[int]) -> None:
+    state = CliffordFrameState(2, seed=42)
+    fragment = "H 0\nCX 0 1\nR 0"
+    with pytest.raises(ValueError):
+        state.replay(clifft.parse(fragment + ("\nM 1" if bits else "")), bits)
+    assert state.expectation_value("IZ") == state.expectation_value("ZI") == 1
+    draws = clifft.parse("REPEAT 32 {\nH 0\nM 0\n}")
+    assert state.apply(draws) == CliffordFrameState(2, seed=42).apply(draws)
+
+
+@pytest.mark.parametrize("bit", [0, 1])
+def test_replay_explicit_measurement_before_reset(bit: int) -> None:
+    state = CliffordFrameState(2, seed=42)
+    circuit = clifft.parse("H 0\nCX 0 1\nM 0\nR 0\nM 1")
+    assert state.replay(circuit, [bit, bit]) == [0.5, float(bit)]
+    assert state.apply(clifft.parse("M 0 1")) == [0, bit]
+    draws = clifft.parse("REPEAT 32 {\nH 0\nM 0\n}")
+    assert state.apply(draws) == CliffordFrameState(2, seed=42).apply(draws)
+
+
+def test_replay_active_reset_and_rare_outcome() -> None:
+    state = CliffordFrameState(1, seed=7)
+    state.apply(clifft.parse("H 0\nR_Z(0.000001) 0\nH 0"))
+    with pytest.raises(ValueError):
+        state.replay(clifft.parse("R 0"), [])
+    p1 = state.replay(clifft.parse("M 0\nR 0"), [1])
+    assert p1[0] == pytest.approx(math.sin(math.pi * 0.000001 / 2) ** 2, rel=1e-10, abs=0)
+    assert state.expectation_value("Z") == 1
+
+
+def test_replay_reset_with_numerical_dust() -> None:
+    state = CliffordFrameState(1)
+    # The zero branch has probability sin(pi * 1e-10 / 2)**2, below the dust threshold.
+    state.apply(clifft.parse("H 0\nR_Z(1e-10) 0\nH 0\nX 0"))
+    assert state.active_width == 1
+    assert state.replay(clifft.parse("R 0"), []) == []
+    assert state.active_width == 0
+    assert state.expectation_value("Z") == 1
+
+
+@pytest.mark.parametrize("bits", [[], [0, 1], [-1], [2]])
+def test_replay_requires_one_bit_per_measurement(bits: list[int]) -> None:
+    state = CliffordFrameState(1)
+    with pytest.raises(ValueError):
+        state.replay(clifft.parse("X 0\nM 0"), bits)
+    assert state.expectation_value("Z") == 1
 
 
 def test_copy_does_not_consume_live_randomness() -> None:
@@ -90,7 +138,7 @@ def test_wide_frame_with_one_active_coordinate(n: int) -> None:
     middle = "I" * (n - 2)
     assert state.active_width == state.peak_active_width == 1
     assert state.expectation_value(f"-Y{middle}X") == pytest.approx(-math.sin(math.pi / 8))
-    assert state.expectation_value(Pauli(f"-Y{middle}Y")) == pytest.approx(math.cos(math.pi / 8))
+    assert state.expectation_value(f"-Y{middle}Y") == pytest.approx(math.cos(math.pi / 8))
 
     branch = state.copy(seed=2)
     a, b = branch.apply(clifft.parse(f"M {last} 0"))
@@ -98,7 +146,7 @@ def test_wide_frame_with_one_active_coordinate(n: int) -> None:
     assert branch.active_width == 0
     branch.apply(clifft.parse(f"X {last}"))
     assert branch.expectation_value(f"Z{middle}I") == (-1) ** (1 - a)
-    assert branch.expectation_value(Pauli(f"I{middle}Z")) == (-1) ** b
+    assert branch.expectation_value(f"I{middle}Z") == (-1) ** b
     assert state.expectation_value(f"X{middle}X") == pytest.approx(math.cos(math.pi / 8))
 
 
@@ -107,7 +155,7 @@ def test_active_width_limit_on_branches_and_replay() -> None:
     state.apply(clifft.parse("H 48\nR_Z(0.25) 48"))
     grow = clifft.parse("H 0\nR_Z(0.25) 0")
     with pytest.raises(ValueError, match="max_active_width"):
-        state._replay(grow, [])
+        state.replay(grow, [])
     branch = state.copy(seed=2)
     with pytest.raises(ValueError, match="max_active_width"):
         branch.apply(grow)
