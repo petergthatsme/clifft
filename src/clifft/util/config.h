@@ -7,6 +7,9 @@
 
 namespace clifft {
 
+// Bound quadratic tableau storage for physical qubits.
+inline constexpr uint32_t kMaxTableauQubits = 65'536;
+
 // Maximum targets per instruction line (defense against malicious input).
 // 1M targets is far beyond any legitimate use case.
 constexpr uint32_t kMaxTargetsPerInstruction = 1'000'000;

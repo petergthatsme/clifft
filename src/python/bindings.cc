@@ -1,3 +1,4 @@
+#include "clifft/api/clifford_frame_state.h"
 #include "clifft/api/program.h"
 #include "clifft/api/reference_syndrome.h"
 #include "clifft/api/sampler.h"
@@ -33,6 +34,7 @@
 #include "clifft/util/runtime_isa.h"
 #include "clifft/util/version.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <limits>
@@ -1101,6 +1103,25 @@ NB_MODULE(_clifft_core, m) {
                    std::to_string(c.num_qubits) + " qubits, " + std::to_string(c.num_measurements) +
                    " measurements)";
         });
+
+    using clifft::CliffordFrameState;
+    nb::class_<CliffordFrameState>(m, "CliffordFrameState",
+                                   "One evolving quantum trajectory in a Clifford frame.")
+        .def(nb::init<uint32_t, std::optional<uint64_t>, std::optional<uint32_t>>(), nb::arg("n"),
+             nb::kw_only(), nb::arg("seed") = nb::none(), nb::arg("max_active_width") = nb::none())
+        .def("apply", &CliffordFrameState::apply, nb::arg("circuit"),
+             "Apply a parsed fragment and return measurement bits in execution order.")
+        .def("copy", &CliffordFrameState::copy, nb::kw_only(), nb::arg("seed") = nb::none(),
+             "Copy the quantum state with a fresh, independently seeded measurement stream.")
+        .def("expectation_value", &CliffordFrameState::expectation_value, nb::arg("pauli"),
+             "Evaluate a signed Pauli label with qubit 0 on the right.")
+        .def("replay", &CliffordFrameState::replay, nb::arg("circuit"), nb::arg("bits"),
+             "Project onto one bit per M in execution order and return each conditional P(1). "
+             "Resets must be deterministic. Failure leaves the state unchanged. "
+             "Replay never advances the measurement stream.")
+        .def_prop_ro("active_width", &CliffordFrameState::active_width)
+        .def_prop_ro("peak_active_width", &CliffordFrameState::peak_active_width)
+        .def_prop_ro("norm_squared", &CliffordFrameState::norm_squared);
 
     nb::class_<clifft::Qasm2Import>(
         m, "Qasm2Import",

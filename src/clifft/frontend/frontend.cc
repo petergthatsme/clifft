@@ -1,6 +1,7 @@
 #include "clifft/frontend/frontend.h"
 
 #include "clifft/tableau/tableau.h"
+#include "clifft/util/config.h"
 #include "clifft/util/numeric.h"
 
 #include <algorithm>
@@ -410,11 +411,10 @@ HirModule trace(const Circuit& circuit, const InstrumentTraceOptions* instrument
     if (circuit.nodes.size() > kUnknownSourceNode) {
         throw std::overflow_error("Circuit exceeds the HIR source-node index limit");
     }
-    // Avoid an accidental multi-gigabyte tableau allocation. This
-    // conservative safety ceiling is far above practical circuit sizes.
-    if (circuit.num_qubits > 65536) {
-        throw std::runtime_error("Circuit exceeds the 65536-qubit frontend safety limit: " +
-                                 std::to_string(circuit.num_qubits) + " qubits");
+    if (circuit.num_qubits > kMaxTableauQubits) {
+        throw std::runtime_error(
+            "Circuit exceeds the " + std::to_string(kMaxTableauQubits) +
+            "-qubit frontend safety limit: " + std::to_string(circuit.num_qubits) + " qubits");
     }
     if (instruments != nullptr && instruments->forced_traceout_node.has_value()) {
         const size_t node_index = *instruments->forced_traceout_node;

@@ -297,3 +297,90 @@ assert np.allclose(result.exp_vals, 1.0)
 Each Pauli product passed to `EXP_VAL`, such as `X0`, `Z0*Z1`, or
 `X0*Y1*Z2`, produces one column with values in `[-1, +1]`. The program reports
 the number of columns as `program.num_exp_vals`.
+
+## Continue a trajectory from Python
+
+When the next gates depend on a decision in Python, use
+`clifft.experimental.CliffordFrameState` to evolve one state across calls.
+Copy it to try a measurement while preserving the original state:
+
+```python
+import clifft
+from clifft.experimental import CliffordFrameState
+
+live = CliffordFrameState(2, seed=10, max_active_width=1)
+live.apply(clifft.parse("H 0\nR_Z(0.125) 0\nCX 0 1"))
+branch = live.copy(seed=11)
+bits = branch.apply(clifft.parse("M 1 0"))
+assert bits[0] == bits[1]
+assert live.expectation_value("XX") > 0.9
+assert branch.expectation_value("XX") == 0
+```
+
+The state starts in the all-zero basis state. The Clifford frame uses space
+quadratic in the physical qubit count and shares the frontend's 65,536-qubit
+safety limit. Dense storage grows exponentially with the active width.
+For example, `CliffordFrameState(49, max_active_width=20)` allows 49
+physical qubits and at most 20 active coordinates. Copies inherit the cap.
+The default (`None`) imposes no user cap. If a rotation would exceed the
+cap, `apply` raises `ValueError` before allocating the larger buffer.
+Earlier operations may have run; discard that state.
+
+`apply` and `replay` accept a parsed `Circuit` containing `H`, `S`, `S_DAG`,
+`X`, `Y`, `Z`, `CX`, `CZ`, `SWAP`, `T`, `T_DAG`, `R_X`, `R_Y`, `R_Z`,
+Z measurements (`M`) and Z resets (`R`). Use plain qubit targets and omit
+noise arguments.
+
+Rotation angles are in half-turns. For example, `R_X(0.5)` rotates by
+$\pi/2$ about X. `RZ` is an alias for `R`. The X and Y resets `RX` and
+`RY` are unsupported.
+As in online sampling, angles less than `1e-12` half-turns from a multiple
+of `0.5` or from `+0.25` or `-0.25` modulo 2 round to that value.
+
+Unsupported operations cause an error before the fragment runs. `apply`
+returns one bit per explicit measurement in execution order. Reset
+outcomes remain internal. Copies start a separate random stream. Omitting
+`seed` draws fresh entropy; use distinct seeds for reproducible branches.
+
+`expectation_value` accepts a Pauli string such as `-XY` with an optional
+sign and qubit 0 on the right. It leaves the state unchanged.
+`active_width` counts the currently active coordinates, `peak_active_width`
+includes the history before a copy, and `norm_squared` reports the sum of
+squared amplitude magnitudes.
+
+### Replay a measurement record
+
+Two simulators can draw different outcomes even with the same seed. Use
+`replay(circuit, bits)` to follow a record from a reference simulator and
+compare intermediate states after each fragment. You can also postselect
+a rare outcome or explore different branches on copies:
+
+```python
+import clifft
+from clifft.experimental import CliffordFrameState
+
+live = CliffordFrameState(2)
+live.apply(clifft.parse("H 0\nCX 0 1"))
+readout = clifft.parse("M 0 1")
+left, right = live.copy(), live.copy()
+assert left.replay(readout, [0, 0]) == [0.5, 0.0]
+assert right.replay(readout, [1, 1]) == [0.5, 1.0]
+assert live.expectation_value("XX") == 1
+right.apply(clifft.parse("X 0"))
+assert right.apply(readout) == [0, 1]
+```
+
+Supply one bit per `M` in execution order. Each returned value is the
+probability of **one** given the preceding bits, even when you requested
+zero. Here the first measurement determines the second. On success, the
+state continues from the selected branch. Replay never consumes random draws.
+
+An unreachable bit or a reset with a random outcome raises `ValueError`.
+Clifft treats relative branch probabilities at or below `1e-18` as zero
+when deciding reachability. A reset after measuring the same qubit is
+deterministic. To specify an otherwise hidden reset outcome, insert an `M`
+immediately before the `R` and include its bit in the record.
+
+Replay works on a temporary copy so a failed call leaves the original state
+unchanged. For benchmarks, replay lets you compare runs along the same
+branch. Time `apply` separately to measure ordinary sampling throughput.
