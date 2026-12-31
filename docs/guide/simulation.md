@@ -308,7 +308,7 @@ Copy it to try a measurement while preserving the original state:
 import clifft
 from clifft.experimental import CliffordFrameState
 
-live = CliffordFrameState(2, seed=10)
+live = CliffordFrameState(2, seed=10, max_active_width=1)
 live.apply(clifft.parse("H 0\nR_Z(0.125) 0\nCX 0 1"))
 branch = live.copy(seed=11)
 bits = branch.apply(clifft.parse("M 1 0"))
@@ -317,7 +317,15 @@ assert live.expectation_value("XX") > 0.9
 assert branch.expectation_value("XX") == 0
 ```
 
-The state starts in the all-zero basis state and supports 1 to 17 qubits.
+The state starts in the all-zero basis state. The Clifford frame uses space
+quadratic in the physical qubit count and shares the frontend's 65,536-qubit
+safety limit. Dense storage grows exponentially with the active width.
+For example, `CliffordFrameState(49, max_active_width=20)` allows 49
+physical qubits and at most 20 active coordinates. Copies inherit the cap.
+The default (`None`) imposes no user cap. If a rotation would exceed the
+cap, `apply` raises `ValueError` before allocating the larger buffer.
+Earlier operations may have run; discard that state.
+
 `apply` accepts a parsed `Circuit` containing H, S, X, Y, Z, CX, `R_Z`,
 Z measurements (`M`) and resets (`R`). Angles in `R_Z` are in half-turns;
 `RZ` is a reset alias. Use plain qubit targets and omit noise arguments.
@@ -330,5 +338,4 @@ outcomes remain internal. Copies start a separate random stream. Omitting
 on the right) or a Hermitian Qiskit `Pauli`. It leaves the state unchanged.
 `active_width` counts the currently active coordinates, `peak_active_width`
 includes the history before a copy, and `norm_squared` reports the sum of
-squared amplitude magnitudes. Storage for amplitudes grows exponentially
-with peak active width.
+squared amplitude magnitudes.

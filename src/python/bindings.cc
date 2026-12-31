@@ -490,12 +490,14 @@ class CliffordFrameState {
     using Rotation = clifft::noncomp_detail::OnlineRotation;
     clifft::noncomp_detail::OnlineState quantum_;
     clifft::PauliString axis_;
+    clifft::PauliString observable_;
+    std::optional<uint32_t> max_active_width_;
     clifft::Xoshiro256PlusPlus rng_;
 
     static uint32_t checked_size(uint32_t n) {
-        // Bound worst-case dense storage even if every coordinate activates.
-        if (n == 0 || n > 17)
-            throw std::invalid_argument("expected 1 to 17 qubits");
+        if (n == 0 || n > clifft::kMaxTableauQubits)
+            throw std::invalid_argument("expected 1 to " +
+                                        std::to_string(clifft::kMaxTableauQubits) + " qubits");
         return n;
     }
 
@@ -570,7 +572,13 @@ class CliffordFrameState {
                 quantum_.frame.axis(q, 'Z', axis_);
                 quantum_.rotate(axis_.view(), rotations[rotation++]);
                 if (quantum_.pending()) {
-                    quantum_.state.ensure_capacity(active_width() + 1);
+                    const auto required = active_width() + 1;
+                    if (max_active_width_ && required > *max_active_width_)
+                        throw std::invalid_argument(
+                            "active width " + std::to_string(required) +
+                            " exceeds max_active_width " + std::to_string(*max_active_width_) +
+                            " at circuit line " + std::to_string(node.source_line));
+                    quantum_.state.ensure_capacity(required);
                     quantum_.finish_activation();
                 }
             } else if (gate == Gate::R) {
@@ -605,8 +613,13 @@ class CliffordFrameState {
     }
 
   public:
-    CliffordFrameState(uint32_t n, std::optional<uint64_t> seed)
-        : quantum_(checked_size(n)), axis_(n), rng_(seed.value_or(0)) {
+    CliffordFrameState(uint32_t n, std::optional<uint64_t> seed,
+                       std::optional<uint32_t> max_active_width)
+        : quantum_(checked_size(n)),
+          axis_(n),
+          observable_(n),
+          max_active_width_(max_active_width),
+          rng_(seed.value_or(0)) {
         if (!seed)
             rng_.seed_from_entropy();
     }
@@ -627,7 +640,7 @@ class CliffordFrameState {
 
     CliffordFrameState copy(std::optional<uint64_t> seed) const {
         check_ready();
-        CliffordFrameState result(quantum_.frame.n, seed);
+        CliffordFrameState result(quantum_.frame.n, seed, max_active_width_);
         auto& dest = result.quantum_;
         dest.frame.copy_tableau(quantum_.frame);
         dest.state.ensure_capacity(active_width());
@@ -665,7 +678,6 @@ class CliffordFrameState {
     double expectation_value(nb::object pauli) {
         check_ready();
         const auto n = quantum_.frame.n;
-        uint64_t x = 0, z = 0;
         bool negative = false;
         if (nb::isinstance<nb::str>(pauli)) {
             auto label = nb::cast<std::string>(pauli);
@@ -674,9 +686,9 @@ class CliffordFrameState {
                 label.erase(0, 1);
             if (label.size() != n || label.find_first_not_of("IXYZ") != std::string::npos)
                 throw std::invalid_argument("expected one I, X, Y or Z per qubit");
-            for (char c : label) {
-                x = (x << 1) | (c == 'X' || c == 'Y');
-                z = (z << 1) | (c == 'Z' || c == 'Y');
+            for (uint32_t q = 0; q < n; ++q) {
+                const char c = label[n - 1 - q];
+                observable_.set_pauli(q, c == 'X' || c == 'Y', c == 'Z' || c == 'Y');
             }
         } else {
             // Qiskit orders the masks by qubit and supplies a separate (-i)^phase.
@@ -684,13 +696,10 @@ class CliffordFrameState {
                 nb::ndarray<nb::numpy, const bool, nb::ndim<1>, nb::device::cpu> bits;
                 if (!nb::try_cast(values, bits, false) || bits.shape(0) != n)
                     throw std::invalid_argument("expected a boolean vector of state width");
-                uint64_t result = 0;
-                for (uint32_t i = 0; i < n; ++i)
-                    result |= uint64_t{bits(i)} << i;
-                return result;
+                return bits;
             };
-            x = mask(pauli.attr("x"));
-            z = mask(pauli.attr("z"));
+            const auto x = mask(pauli.attr("x"));
+            const auto z = mask(pauli.attr("z"));
             auto index = nb::steal<nb::object>(PyNumber_Index(pauli.attr("phase").ptr()));
             if (!index.is_valid())
                 throw nb::python_error();
@@ -698,10 +707,11 @@ class CliffordFrameState {
             if (!nb::try_cast(index, phase) || (phase != 0 && phase != 2))
                 throw std::invalid_argument("expected Hermitian Pauli phase 0 or 2");
             negative = phase == 2;
+            for (uint32_t q = 0; q < n; ++q)
+                observable_.set_pauli(q, x(q), z(q));
         }
         // map includes the intrinsic i of each Y factor.
-        quantum_.frame.map(clifft::MaskView{std::span(&x, 1)}, clifft::MaskView{std::span(&z, 1)},
-                           axis_);
+        quantum_.frame.map(observable_.x(), observable_.z(), axis_);
         const auto p = quantum_.populations(axis_.view());
         if (!clifft::is_finite_non_negative(p.zero) || !clifft::is_finite_non_negative(p.one) ||
             !clifft::is_finite_robust(p.total()) || p.total() <= 0)
@@ -1334,8 +1344,8 @@ NB_MODULE(_clifft_core, m) {
 
     nb::class_<CliffordFrameState>(m, "CliffordFrameState",
                                    "One evolving quantum trajectory in a Clifford frame.")
-        .def(nb::init<uint32_t, std::optional<uint64_t>>(), nb::arg("n"), nb::kw_only(),
-             nb::arg("seed") = nb::none())
+        .def(nb::init<uint32_t, std::optional<uint64_t>, std::optional<uint32_t>>(), nb::arg("n"),
+             nb::kw_only(), nb::arg("seed") = nb::none(), nb::arg("max_active_width") = nb::none())
         .def("apply", &CliffordFrameState::apply, nb::arg("circuit"),
              "Apply a parsed fragment and return measurement bits in execution order.")
         .def("copy", &CliffordFrameState::copy, nb::kw_only(), nb::arg("seed") = nb::none(),

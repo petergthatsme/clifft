@@ -3,6 +3,7 @@
 import math
 
 import pytest
+from qiskit.quantum_info import Pauli
 
 import clifft
 from clifft.experimental import CliffordFrameState
@@ -61,3 +62,53 @@ def test_reject_whole_fragment_before_applying_prefix(suffix: str) -> None:
 def test_invalid_pauli(label: str) -> None:
     with pytest.raises(ValueError):
         CliffordFrameState(2).expectation_value(label)
+
+
+@pytest.mark.parametrize("n", [18, 49, 63, 64, 65, 129])
+def test_wide_frame_with_one_active_coordinate(n: int) -> None:
+    state = CliffordFrameState(n, seed=1, max_active_width=1)
+    last = n - 1
+    state.apply(clifft.parse(f"H {last}\nR_Z(0.125) {last}\nCX {last} 0"))
+    middle = "I" * (n - 2)
+    assert state.active_width == state.peak_active_width == 1
+    assert state.expectation_value(f"-Y{middle}X") == pytest.approx(-math.sin(math.pi / 8))
+    assert state.expectation_value(Pauli(f"-Y{middle}Y")) == pytest.approx(math.cos(math.pi / 8))
+
+    branch = state.copy(seed=2)
+    a, b = branch.apply(clifft.parse(f"M {last} 0"))
+    assert a == b
+    assert branch.active_width == 0
+    branch.apply(clifft.parse(f"X {last}"))
+    assert branch.expectation_value(f"Z{middle}I") == (-1) ** (1 - a)
+    assert branch.expectation_value(Pauli(f"I{middle}Z")) == (-1) ** b
+    assert state.expectation_value(f"X{middle}X") == pytest.approx(math.cos(math.pi / 8))
+
+
+def test_active_width_limit_on_branches_and_replay() -> None:
+    state = CliffordFrameState(49, seed=1, max_active_width=1)
+    state.apply(clifft.parse("H 48\nR_Z(0.25) 48"))
+    grow = clifft.parse("H 0\nR_Z(0.25) 0")
+    with pytest.raises(ValueError, match="max_active_width"):
+        state._replay(grow, [])
+    branch = state.copy(seed=2)
+    with pytest.raises(ValueError, match="max_active_width"):
+        branch.apply(grow)
+    with pytest.raises(RuntimeError):
+        branch.copy()
+    state.apply(clifft.parse("M 48"))
+    state.apply(grow)
+    assert state.active_width == state.peak_active_width == 1
+
+
+def test_zero_active_width_allows_clifford_operations() -> None:
+    state = CliffordFrameState(49, max_active_width=0)
+    state.apply(clifft.parse("H 48\nR_Z(0.5) 48"))
+    assert state.peak_active_width == 0
+    with pytest.raises(ValueError, match="max_active_width"):
+        state.apply(clifft.parse("R_Z(0.125) 48"))
+
+
+@pytest.mark.parametrize("n", [0, 65537])
+def test_invalid_frame_size(n: int) -> None:
+    with pytest.raises(ValueError):
+        CliffordFrameState(n)
