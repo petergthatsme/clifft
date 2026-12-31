@@ -328,7 +328,9 @@ Earlier operations may have run; discard that state.
 
 `apply` accepts a parsed `Circuit` containing H, S, X, Y, Z, CX, `R_Z`,
 Z measurements (`M`) and resets (`R`). Angles in `R_Z` are in half-turns;
-`RZ` is a reset alias. Use plain qubit targets and omit noise arguments.
+`RZ` is a reset alias. As in online sampling, `R_Z` angles less than
+`1e-12` half-turns from a Clifford, T or T-dagger rotation round to that
+rotation before execution. Use plain qubit targets and omit noise arguments.
 Unsupported operations cause an error before the fragment runs. The returned
 list contains one bit per explicit measurement in execution order. Reset
 outcomes remain internal. Copies start a separate random stream. Omitting

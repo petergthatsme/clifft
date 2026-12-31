@@ -26,6 +26,8 @@
 #include "clifft/optimizer/rotation_simplification_pass.h"
 #include "clifft/optimizer/statevector_squeeze_pass.h"
 #include "clifft/sampling/executor.h"
+#include "clifft/sampling/kernels.h"
+#include "clifft/sampling/pauli_preparation.h"
 #include "clifft/sampling/sampler.h"
 #include "clifft/sampling/state_queries.h"
 #include "clifft/util/config.h"
@@ -37,7 +39,6 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
-#include <cmath>
 #include <limits>
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
@@ -531,12 +532,9 @@ class CliffordFrameState {
                 case Gate::R_Z: {
                     if (node.args.size() != 1)
                         throw std::invalid_argument("R_Z requires one angle in half-turns");
-                    const double angle = node.args[0];
-                    Rotation rotation{clifft::sampling::prepare_promotion(angle), std::nullopt};
-                    // Only exact Clifford angles can skip the coherent rotation.
-                    if (std::remainder(angle, 0.5) == 0)
-                        rotation.clifford = clifft::classify_clifford_rotation(angle);
-                    rotations.push_back(rotation);
+                    const double angle = clifft::canonicalize_rotation_angle(node.args[0]);
+                    rotations.push_back({clifft::sampling::prepare_promotion(angle),
+                                         clifft::classify_clifford_rotation(angle)});
                     break;
                 }
                 default:
@@ -712,11 +710,15 @@ class CliffordFrameState {
         }
         // map includes the intrinsic i of each Y factor.
         quantum_.frame.map(observable_.x(), observable_.z(), axis_);
-        const auto p = quantum_.populations(axis_.view());
-        if (!clifft::is_finite_non_negative(p.zero) || !clifft::is_finite_non_negative(p.one) ||
-            !clifft::is_finite_robust(p.total()) || p.total() <= 0)
-            throw std::runtime_error("invalid measurement populations");
-        return (negative ? -1 : 1) * (p.zero - p.one) / p.total();
+        const auto axis = axis_.view();
+        if (quantum_.dormant_x(axis))
+            return 0.0;
+        const auto active = quantum_.active(axis);
+        const double value = clifft::sampling::expectation_value(
+            quantum_.state, clifft::sampling::prepare_pauli_unchecked(active, active_width()));
+        if (!clifft::is_finite_robust(value))
+            throw std::runtime_error("invalid Pauli expectation value");
+        return negative != axis.sign() ? -value : value;
     }
 };
 

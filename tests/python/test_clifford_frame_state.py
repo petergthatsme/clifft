@@ -26,6 +26,24 @@ def test_sequential_fragments_and_branch_reset() -> None:
     assert state.norm_squared == pytest.approx(1)
 
 
+def test_small_pauli_expectation() -> None:
+    # The two measurement probabilities agree to nine decimal places.
+    state = CliffordFrameState(6)
+    state.apply(clifft.parse("H 0 1 2 3 4 5\nR_Z(0.01) 0 1 2 3 4 5"))
+    expected = math.sin(0.01 * math.pi) ** 6
+    assert state.expectation_value("YYYYYY") == pytest.approx(expected, rel=1e-11, abs=0)
+
+
+@pytest.mark.parametrize("base", [0.25, 0.5])
+@pytest.mark.parametrize(("offset", "snaps"), [(5e-13, True), (2e-12, False)])
+def test_rotation_tolerance(base: float, offset: float, snaps: bool) -> None:
+    state = CliffordFrameState(1)
+    state.apply(clifft.parse(f"H 0\nR_Z({base + offset}) 0"))
+    angle = math.pi * (base if snaps else base + offset)
+    assert state.expectation_value("X") == pytest.approx(math.cos(angle), abs=1e-14)
+    assert state.active_width == int(base == 0.25 or not snaps)
+
+
 def test_projections_and_rejected_record() -> None:
     state = CliffordFrameState(2, seed=0)
     state.apply(clifft.parse("H 1\nCX 1 0\nX 0"))
