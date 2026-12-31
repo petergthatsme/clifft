@@ -73,6 +73,8 @@ std::vector<CliffordFrameState::Rotation> CliffordFrameState::prepare(
                 break;
             }
             default:
+                if (gate >= Gate::UNKNOWN)
+                    throw std::invalid_argument("invalid gate ID");
                 throw std::invalid_argument("CliffordFrameState does not support " +
                                             std::string(gate_name(gate)));
         }
@@ -81,8 +83,8 @@ std::vector<CliffordFrameState::Rotation> CliffordFrameState::prepare(
             throw std::invalid_argument("invalid gate operands");
         for (auto target : node.targets) {
             if (target.is_rec() || target.is_inverted() || target.has_pauli() ||
-                target.value() >= quantum_.frame.n)
-                throw std::invalid_argument("expected a plain qubit within the state");
+                target.value() >= circuit.num_qubits)
+                throw std::invalid_argument("expected a plain qubit within the circuit");
         }
     }
     if (records != circuit.num_measurements)

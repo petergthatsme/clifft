@@ -6,6 +6,7 @@
 // the complete joint distribution of a sampling plan against an independent
 // dense calculation.
 
+#include "clifft/api/clifford_frame_state.h"
 #include "clifft/circuit/parser.h"
 #include "clifft/frontend/frontend.h"
 #include "clifft/optimizer/pass_factory.h"
@@ -29,9 +30,11 @@
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <cmath>
 #include <complex>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -618,6 +621,22 @@ std::vector<SignedRegionCase> signed_region_cases() {
 }
 
 }  // namespace
+
+TEST_CASE("CliffordFrameState rejects malformed fragments before applying any gates",
+          "[runtime_frame]") {
+    CliffordFrameState state(2, 42);
+    auto fragment = parse("X 0\nCX 0 1");
+    SECTION("gate outside the registry") {
+        fragment.nodes.back().gate = static_cast<GateType>(UINT16_MAX);
+    }
+    SECTION("target inside the state but outside the declared circuit") {
+        fragment.num_qubits = 1;
+    }
+    REQUIRE_THROWS_AS(state.apply(fragment), std::invalid_argument);
+    REQUIRE_THROWS_AS(state.replay(fragment, {}), std::invalid_argument);
+    REQUIRE(state.expectation_value("IZ") == 1);
+    REQUIRE(state.expectation_value("ZI") == 1);
+}
 
 TEST_CASE("Signed T regions match the dense oracle", "[runtime_frame][sampling]") {
     for (const SignedRegionCase& test : signed_region_cases()) {
