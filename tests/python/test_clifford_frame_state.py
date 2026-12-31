@@ -1,8 +1,11 @@
 """Evolution, projection, and branching of a single Clifford frame."""
 
 import math
+from itertools import product
 
 import pytest
+from qiskit.quantum_info import Pauli, Statevector
+from utils_qiskit import qiskit_statevector, stim_to_qiskit_noiseless
 
 import clifft
 from clifft.experimental import CliffordFrameState
@@ -33,13 +36,42 @@ def test_small_pauli_expectation() -> None:
     assert state.expectation_value("YYYYYY") == pytest.approx(expected, rel=1e-11, abs=0)
 
 
+def test_mixed_rotations_and_cliffords_match_aer() -> None:
+    text = "R_X(0.31) 0\nR_Y(-0.17) 1\nT 0\nCZ 0 1\nS_DAG 0\nT_DAG 1\nR_Y(0.23) 0"
+    circuit = stim_to_qiskit_noiseless(text)
+    circuit.swap(0, 1)
+    reference = Statevector(qiskit_statevector(circuit))
+    state = CliffordFrameState(2)
+    state.apply(clifft.parse(text + "\nSWAP 0 1"))
+    for pair in product("IXYZ", repeat=2):
+        label = "-" + "".join(pair)
+        expected = reference.expectation_value(Pauli(label)).real
+        assert state.expectation_value(label) == pytest.approx(expected, abs=1e-12)
+
+
+@pytest.mark.parametrize("bit", [0, 1])
+def test_replay_cliffords_across_words(bit: int) -> None:
+    state = CliffordFrameState(65, max_active_width=0)
+    state.apply(clifft.parse("H 0 64\nS_DAG 0\nCZ 0 64\nSWAP 0 64"))
+    # Measuring qubit 0 leaves qubit 64 in the -Y or +Y eigenstate.
+    branch = state.copy()
+    readout = clifft.parse("M 0\nR 0\nS 64\nH 64\nM 64")
+    assert branch.replay(readout, [bit, bit]) == [0.5, float(bit)]
+    assert branch.apply(clifft.parse("M 0 64")) == [0, bit]
+    assert state.expectation_value("Y" + "I" * 63 + "Z") == -1
+
+
+@pytest.mark.parametrize("axis", ["X", "Y", "Z"])
 @pytest.mark.parametrize("base", [0.25, 0.5])
 @pytest.mark.parametrize(("offset", "snaps"), [(5e-13, True), (2e-12, False)])
-def test_rotation_tolerance(base: float, offset: float, snaps: bool) -> None:
+def test_rotation_tolerance(axis: str, base: float, offset: float, snaps: bool) -> None:
     state = CliffordFrameState(1)
-    state.apply(clifft.parse(f"H 0\nR_Z({base + offset}) 0"))
+    if axis == "Z":
+        state.apply(clifft.parse("H 0"))
+    state.apply(clifft.parse(f"R_{axis}({base + offset}) 0"))
     angle = math.pi * (base if snaps else base + offset)
-    assert state.expectation_value("X") == pytest.approx(math.cos(angle), abs=1e-14)
+    observable = "X" if axis == "Z" else "Z"
+    assert state.expectation_value(observable) == pytest.approx(math.cos(angle), abs=1e-14)
     assert state.active_width == int(base == 0.25 or not snaps)
 
 
@@ -114,7 +146,9 @@ def test_copy_does_not_consume_live_randomness() -> None:
     assert live.apply(draws) == control.apply(draws) != branch_bits
 
 
-@pytest.mark.parametrize("suffix", ["T 0", "M !0", "M(0.25) 0", "M 0\nCX rec[-1] 1", "X 2"])
+@pytest.mark.parametrize(
+    "suffix", ["CY 0 1", "T(0.1) 0", "M !0", "M(0.25) 0", "CX rec[-1] 1", "CZ 1 rec[-1]", "X 2"]
+)
 def test_reject_whole_fragment_before_applying_prefix(suffix: str) -> None:
     state = CliffordFrameState(2, seed=42)
     with pytest.raises(ValueError):

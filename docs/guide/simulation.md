@@ -326,13 +326,19 @@ The default (`None`) imposes no user cap. If a rotation would exceed the
 cap, `apply` raises `ValueError` before allocating the larger buffer.
 Earlier operations may have run; discard that state.
 
-`apply` accepts a parsed `Circuit` containing H, S, X, Y, Z, CX, `R_Z`,
-Z measurements (`M`) and resets (`R`). Angles in `R_Z` are in half-turns;
-`RZ` is a reset alias. As in online sampling, `R_Z` angles less than
-`1e-12` half-turns from a Clifford, T or T-dagger rotation round to that
-rotation before execution. Use plain qubit targets and omit noise arguments.
-Unsupported operations cause an error before the fragment runs. The returned
-list contains one bit per explicit measurement in execution order. Reset
+`apply` and `replay` accept a parsed `Circuit` containing `H`, `S`, `S_DAG`,
+`X`, `Y`, `Z`, `CX`, `CZ`, `SWAP`, `T`, `T_DAG`, `R_X`, `R_Y`, `R_Z`,
+Z measurements (`M`) and Z resets (`R`). Use plain qubit targets and omit
+noise arguments.
+
+Rotation angles are in half-turns. For example, `R_X(0.5)` rotates by
+$\pi/2$ about X. `RZ` is an alias for `R`. The X and Y resets `RX` and
+`RY` are unsupported.
+As in online sampling, angles less than `1e-12` half-turns from a multiple
+of `0.5` or from `+0.25` or `-0.25` modulo 2 round to that value.
+
+Unsupported operations cause an error before the fragment runs. `apply`
+returns one bit per explicit measurement in execution order. Reset
 outcomes remain internal. Copies start a separate random stream. Omitting
 `seed` draws fresh entropy; use distinct seeds for reproducible branches.
 

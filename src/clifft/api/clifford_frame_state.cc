@@ -9,6 +9,7 @@
 #include "clifft/util/numeric.h"
 
 #include <algorithm>
+#include <cassert>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -39,21 +40,34 @@ std::vector<CliffordFrameState::Rotation> CliffordFrameState::prepare(
     for (const auto& node : circuit.nodes) {
         const auto gate = node.gate;
         switch (gate) {
+            case Gate::M:
+                ++records;
+                [[fallthrough]];
             case Gate::H:
             case Gate::S:
+            case Gate::S_DAG:
             case Gate::X:
             case Gate::Y:
             case Gate::Z:
             case Gate::CX:
+            case Gate::CZ:
+            case Gate::SWAP:
             case Gate::R:
+                if (!node.args.empty())
+                    throw std::invalid_argument("unexpected gate arguments");
                 break;
-            case Gate::M:
-                ++records;
-                break;
+            case Gate::T:
+            case Gate::T_DAG:
+            case Gate::R_X:
+            case Gate::R_Y:
             case Gate::R_Z: {
-                if (node.args.size() != 1)
-                    throw std::invalid_argument("R_Z requires one angle in half-turns");
-                const double angle = canonicalize_rotation_angle(node.args[0]);
+                const bool fixed = gate == Gate::T || gate == Gate::T_DAG;
+                if (node.args.size() != (fixed ? 0u : 1u))
+                    throw std::invalid_argument(
+                        std::string(gate_name(gate)) +
+                        (fixed ? " takes no arguments" : " requires one angle in half-turns"));
+                const double angle = fixed ? (gate == Gate::T ? 0.25 : -0.25)
+                                           : canonicalize_rotation_angle(node.args[0]);
                 rotations.push_back(
                     {sampling::prepare_promotion(angle), classify_clifford_rotation(angle)});
                 break;
@@ -62,8 +76,6 @@ std::vector<CliffordFrameState::Rotation> CliffordFrameState::prepare(
                 throw std::invalid_argument("CliffordFrameState does not support " +
                                             std::string(gate_name(gate)));
         }
-        if (gate != Gate::R_Z && !node.args.empty())
-            throw std::invalid_argument("unexpected gate arguments");
         const bool pair = gate_arity(gate) == GateArity::PAIR;
         if (node.targets.size() != (pair ? 2u : 1u) || (pair && node.targets[0] == node.targets[1]))
             throw std::invalid_argument("invalid gate operands");
@@ -86,8 +98,11 @@ std::optional<CliffordFrameState::ReplayFailure> CliffordFrameState::execute(
     for (const auto& node : circuit.nodes) {
         const auto gate = node.gate;
         const auto q = node.targets[0].value();
-        if (gate == Gate::R_Z) {
-            quantum_.frame.axis(q, 'Z', axis_);
+        // Every non-Clifford unitary accepted by prepare is a single-qubit rotation.
+        if (is_unitary(gate) && !is_clifford(gate)) {
+            assert(rotation < rotations.size());
+            const char basis = gate == Gate::R_X ? 'X' : gate == Gate::R_Y ? 'Y' : 'Z';
+            quantum_.frame.axis(q, basis, axis_);
             quantum_.rotate(axis_.view(), rotations[rotation++]);
             if (quantum_.pending()) {
                 const auto required = active_width() + 1;
@@ -132,6 +147,7 @@ std::optional<CliffordFrameState::ReplayFailure> CliffordFrameState::execute(
             quantum_.frame.physical(gate, q, b, {});
         }
     }
+    assert(rotation == rotations.size());
     return std::nullopt;
 }
 
